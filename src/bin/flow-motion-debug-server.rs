@@ -3,30 +3,22 @@
 mod protocol;
 
 use protocol::{
-    BUTTON_A, BUTTON_B, BUTTON_BOTH_TRIGGERS, BUTTON_GRIP, BUTTON_JOYSTICK, BUTTON_SWITCH_HAND,
-    BUTTON_SYSTEM, BUTTON_TRIGGER, FRAME_SIZE, InputFrame,
+    BUTTON_A, BUTTON_B, BUTTON_GRIP, BUTTON_JOYSTICK, BUTTON_SYSTEM, BUTTON_TRIGGER, FRAME_SIZE,
+    InputFrame,
 };
 use std::env;
 use std::net::UdpSocket;
 
-const KNOWN_BUTTONS: u16 = BUTTON_TRIGGER
-    | BUTTON_SWITCH_HAND
-    | BUTTON_A
-    | BUTTON_B
-    | BUTTON_GRIP
-    | BUTTON_SYSTEM
-    | BUTTON_BOTH_TRIGGERS
-    | BUTTON_JOYSTICK;
+const KNOWN_BUTTONS: u16 =
+    BUTTON_TRIGGER | BUTTON_A | BUTTON_B | BUTTON_GRIP | BUTTON_SYSTEM | BUTTON_JOYSTICK;
 
 fn action_names(buttons: u16) -> String {
     let actions = [
         (BUTTON_TRIGGER, "Trigger"),
-        (BUTTON_SWITCH_HAND, "SwitchHand"),
         (BUTTON_A, "A"),
         (BUTTON_B, "B"),
         (BUTTON_GRIP, "Grip"),
         (BUTTON_SYSTEM, "System"),
-        (BUTTON_BOTH_TRIGGERS, "BothTriggers"),
         (BUTTON_JOYSTICK, "JoystickButton"),
     ];
     let mut names = actions

@@ -13,8 +13,6 @@
 
 #define BUTTON_TRIGGER (1 << 0)
 
-#define BUTTON_SWITCH_HAND (1 << 1)
-
 #define BUTTON_A (1 << 2)
 
 #define BUTTON_B (1 << 3)

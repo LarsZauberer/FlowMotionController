@@ -2,12 +2,10 @@ pub const FRAME_MAGIC: [u8; 4] = *b"FMC1";
 pub const FRAME_SIZE: usize = 16;
 
 pub const BUTTON_TRIGGER: u16 = 1 << 0;
-pub const BUTTON_SWITCH_HAND: u16 = 1 << 1;
 pub const BUTTON_A: u16 = 1 << 2;
 pub const BUTTON_B: u16 = 1 << 3;
 pub const BUTTON_GRIP: u16 = 1 << 4;
 pub const BUTTON_SYSTEM: u16 = 1 << 5;
-pub const BUTTON_BOTH_TRIGGERS: u16 = 1 << 6;
 pub const BUTTON_JOYSTICK: u16 = 1 << 7;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

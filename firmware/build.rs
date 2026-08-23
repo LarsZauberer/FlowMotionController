@@ -40,12 +40,10 @@ fn action(source: &str, key: &str) -> u16 {
     match setting(source, key) {
         "unmapped" => 0,
         "trigger" => protocol::BUTTON_TRIGGER,
-        "switch_hand" => protocol::BUTTON_SWITCH_HAND,
         "a" => protocol::BUTTON_A,
         "b" => protocol::BUTTON_B,
         "grip" => protocol::BUTTON_GRIP,
         "system" => protocol::BUTTON_SYSTEM,
-        "both_triggers" => protocol::BUTTON_BOTH_TRIGGERS,
         "joystick_button" => protocol::BUTTON_JOYSTICK,
         value => panic!("unsupported {key} action {value:?}"),
     }
