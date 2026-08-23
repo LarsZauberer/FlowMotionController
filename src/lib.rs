@@ -7,8 +7,8 @@ mod protocol;
 
 use calibration::{Calibration, grip_pose_alignment, hand_pose_roll};
 use protocol::{
-    BUTTON_A, BUTTON_B, BUTTON_BOTH_TRIGGERS, BUTTON_GRIP, BUTTON_JOYSTICK, BUTTON_SWITCH_HAND,
-    BUTTON_SYSTEM, BUTTON_TRIGGER, FRAME_SIZE, InputFrame,
+    BUTTON_A, BUTTON_B, BUTTON_GRIP, BUTTON_JOYSTICK, BUTTON_SYSTEM, BUTTON_TRIGGER, FRAME_SIZE,
+    InputFrame,
 };
 use std::env;
 use std::ffi::{CStr, c_char, c_void};
@@ -21,7 +21,6 @@ use std::time::{Duration, Instant};
 use std::{slice, thread};
 
 const INPUT_TIMEOUT: Duration = Duration::from_millis(500);
-const SWITCH_DEBOUNCE: Duration = Duration::from_millis(20);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -45,9 +44,6 @@ struct ReceivedFrame {
 struct SharedState {
     latest: Option<ReceivedFrame>,
     peer: Option<SocketAddr>,
-    active_right: bool,
-    switch_was_pressed: bool,
-    switch_changed_at: Option<Instant>,
 }
 
 impl SharedState {
@@ -55,24 +51,22 @@ impl SharedState {
         Self {
             latest: None,
             peer: None,
-            active_right: true,
-            switch_was_pressed: false,
-            switch_changed_at: None,
         }
     }
 }
 
 struct Runtime {
-    shared: Arc<Mutex<SharedState>>,
+    left: Arc<Mutex<SharedState>>,
+    right: Arc<Mutex<SharedState>>,
     stop: Arc<AtomicBool>,
-    server: Mutex<Option<JoinHandle<()>>>,
+    servers: Vec<JoinHandle<()>>,
     calibration: Calibration,
 }
 
 impl Drop for Runtime {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(server) = self.server.lock().expect("server lock poisoned").take() {
+        for server in self.servers.drain(..) {
             let _ = server.join();
         }
     }
@@ -183,24 +177,10 @@ fn handle_frame_at(
     }
     if session_expired {
         shared.peer = Some(peer);
-        shared.switch_was_pressed = false;
-        shared.switch_changed_at = None;
     } else if let Some(previous) = shared.latest
         && !sequence_is_newer(frame.sequence, previous.frame.sequence)
     {
         return;
-    }
-    let pressed = frame.buttons & BUTTON_SWITCH_HAND != 0;
-    if pressed != shared.switch_was_pressed
-        && shared
-            .switch_changed_at
-            .is_none_or(|changed_at| now.duration_since(changed_at) >= SWITCH_DEBOUNCE)
-    {
-        shared.switch_was_pressed = pressed;
-        shared.switch_changed_at = Some(now);
-        if pressed {
-            shared.active_right = !shared.active_right;
-        }
     }
     shared.latest = Some(ReceivedFrame {
         frame,
@@ -244,58 +224,101 @@ fn new_runtime() -> Option<Runtime> {
             return None;
         }
     };
-    let shared = Arc::new(Mutex::new(SharedState::new()));
+    let left = Arc::new(Mutex::new(SharedState::new()));
+    let right = Arc::new(Mutex::new(SharedState::new()));
     let stop = Arc::new(AtomicBool::new(false));
-    let server = if calibration.is_requested() {
-        None
+    let servers = if calibration.is_requested() {
+        Vec::new()
     } else {
-        let address = env_string("FMC_LISTEN_ADDR", "0.0.0.0:4242");
-        let socket = UdpSocket::bind(&address).ok()?;
-        socket
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .ok()?;
-        let server_shared = Arc::clone(&shared);
-        let server_stop = Arc::clone(&stop);
-        let server = thread::Builder::new()
-            .name("flow-motion-controller".to_owned())
-            .spawn(move || run_server(socket, server_shared, server_stop))
-            .ok()?;
-        eprintln!("Flow Motion Controller listening for UDP input on {address}");
-        Some(server)
+        let right_address = env_string("FMC_RIGHT_LISTEN_ADDR", "0.0.0.0:4242");
+        let left_address = env_string("FMC_LEFT_LISTEN_ADDR", "0.0.0.0:4243");
+        let bind = |hand: &str, address: &str| -> Option<UdpSocket> {
+            let socket = UdpSocket::bind(address)
+                .inspect_err(|error| {
+                    eprintln!("Failed to bind {hand}-hand UDP input on {address}: {error}")
+                })
+                .ok()?;
+            socket
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .inspect_err(|error| {
+                    eprintln!("Failed to configure {hand}-hand UDP input on {address}: {error}")
+                })
+                .ok()?;
+            Some(socket)
+        };
+        let right_socket = bind("right", &right_address)?;
+        let left_socket = bind("left", &left_address)?;
+        let right_server = match thread::Builder::new()
+            .name("flow-motion-controller-right".to_owned())
+            .spawn({
+                let shared = Arc::clone(state_for_hand(&left, &right, false));
+                let stop = Arc::clone(&stop);
+                move || run_server(right_socket, shared, stop)
+            }) {
+            Ok(server) => server,
+            Err(error) => {
+                eprintln!("Failed to start right-hand UDP input server: {error}");
+                return None;
+            }
+        };
+        let left_server = match thread::Builder::new()
+            .name("flow-motion-controller-left".to_owned())
+            .spawn({
+                let shared = Arc::clone(state_for_hand(&left, &right, true));
+                let stop = Arc::clone(&stop);
+                move || run_server(left_socket, shared, stop)
+            }) {
+            Ok(server) => server,
+            Err(error) => {
+                eprintln!("Failed to start left-hand UDP input server: {error}");
+                stop.store(true, Ordering::Release);
+                let _ = right_server.join();
+                return None;
+            }
+        };
+        eprintln!("Flow Motion Controller listening for right-hand UDP input on {right_address}");
+        eprintln!("Flow Motion Controller listening for left-hand UDP input on {left_address}");
+        vec![right_server, left_server]
     };
     Some(Runtime {
-        shared,
+        left,
+        right,
         stop,
-        server: Mutex::new(server),
+        servers,
         calibration,
     })
 }
 
 fn poll_runtime(runtime: &Runtime, is_left: bool) -> FlowMotionInput {
-    let shared = runtime.shared.lock().expect("input lock poisoned");
+    let shared = state_for_hand(&runtime.left, &runtime.right, is_left);
+    poll_state_at(shared, Instant::now())
+}
+
+fn state_for_hand<'a>(
+    left: &'a Arc<Mutex<SharedState>>,
+    right: &'a Arc<Mutex<SharedState>>,
+    is_left: bool,
+) -> &'a Arc<Mutex<SharedState>> {
+    if is_left { left } else { right }
+}
+
+fn poll_state_at(shared: &Mutex<SharedState>, now: Instant) -> FlowMotionInput {
+    let shared = shared.lock().expect("input lock poisoned");
     let Some(received) = shared.latest else {
         return FlowMotionInput::default();
     };
 
-    if received.received_at.elapsed() > INPUT_TIMEOUT {
+    if now.duration_since(received.received_at) > INPUT_TIMEOUT {
         return FlowMotionInput::default();
     }
 
-    input_for_hand(received.frame, shared.active_right, is_left)
+    input_from_frame(received.frame)
 }
 
-fn input_for_hand(frame: InputFrame, active_right: bool, is_left: bool) -> FlowMotionInput {
-    let both_triggers = frame.buttons & BUTTON_BOTH_TRIGGERS != 0;
-    if active_right == is_left {
-        return FlowMotionInput {
-            trigger: u8::from(both_triggers),
-            ..FlowMotionInput::default()
-        };
-    }
-
+fn input_from_frame(frame: InputFrame) -> FlowMotionInput {
     let buttons = frame.buttons;
     FlowMotionInput {
-        trigger: u8::from(buttons & BUTTON_TRIGGER != 0 || both_triggers),
+        trigger: u8::from(buttons & BUTTON_TRIGGER != 0),
         a: u8::from(buttons & BUTTON_A != 0),
         b: u8::from(buttons & BUTTON_B != 0),
         grip: u8::from(buttons & BUTTON_GRIP != 0),
@@ -455,71 +478,42 @@ mod input_tests {
     }
 
     #[test]
-    fn both_triggers_reaches_both_hands_without_other_inputs() {
-        let frame = InputFrame {
-            buttons: BUTTON_BOTH_TRIGGERS | BUTTON_A,
-            ..InputFrame::default()
-        };
-
-        let right = input_for_hand(frame, true, false);
-        let left = input_for_hand(frame, true, true);
-        assert_eq!(right.trigger, 1);
-        assert_eq!(right.a, 1);
-        assert_eq!(left.trigger, 1);
-        assert_eq!(left.a, 0);
-    }
-
-    #[test]
-    fn switch_bounce_does_not_toggle_hands_twice() {
-        let shared = Arc::new(Mutex::new(SharedState::new()));
+    fn canonical_hand_selection_routes_controller_states_independently() {
+        let left = Arc::new(Mutex::new(SharedState::new()));
+        let right = Arc::new(Mutex::new(SharedState::new()));
         let start = Instant::now();
-        let peer = "127.0.0.1:4242".parse().unwrap();
-        let frame = |sequence, pressed| InputFrame {
-            sequence,
-            buttons: if pressed { BUTTON_SWITCH_HAND } else { 0 },
-            ..InputFrame::default()
-        };
+        handle_frame_at(
+            &left,
+            "127.0.0.1:4243".parse().unwrap(),
+            InputFrame {
+                buttons: BUTTON_A,
+                joystick_x: i16::MIN,
+                ..InputFrame::default()
+            },
+            start,
+        );
+        handle_frame_at(
+            &right,
+            "127.0.0.1:4242".parse().unwrap(),
+            InputFrame {
+                buttons: BUTTON_B,
+                joystick_y: i16::MAX,
+                ..InputFrame::default()
+            },
+            start,
+        );
 
-        handle_frame_at(&shared, peer, frame(0, true), start);
-        handle_frame_at(
-            &shared,
-            peer,
-            frame(1, false),
-            start + Duration::from_millis(1),
+        let left_input = poll_state_at(state_for_hand(&left, &right, true), start);
+        let right_input = poll_state_at(state_for_hand(&left, &right, false), start);
+        assert_eq!(left_input.a, 1);
+        assert_eq!(left_input.b, 0);
+        assert_eq!(
+            left_input.joystick_x,
+            f32::from(i16::MIN) / f32::from(i16::MAX)
         );
-        handle_frame_at(
-            &shared,
-            peer,
-            frame(2, true),
-            start + Duration::from_millis(2),
-        );
-        handle_frame_at(
-            &shared,
-            peer,
-            frame(3, false),
-            start + Duration::from_millis(21),
-        );
-        handle_frame_at(
-            &shared,
-            peer,
-            frame(4, true),
-            start + Duration::from_millis(22),
-        );
-        handle_frame_at(
-            &shared,
-            peer,
-            frame(5, false),
-            start + Duration::from_millis(23),
-        );
-        assert!(!shared.lock().unwrap().active_right);
-
-        handle_frame_at(
-            &shared,
-            peer,
-            frame(6, true),
-            start + Duration::from_millis(42),
-        );
-        assert!(shared.lock().unwrap().active_right);
+        assert_eq!(right_input.a, 0);
+        assert_eq!(right_input.b, 1);
+        assert_eq!(right_input.joystick_y, 1.0);
     }
 
     #[test]

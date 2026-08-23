@@ -1,30 +1,30 @@
 # Building and understanding the Flow Motion Controller
 
 This guide follows one input from a physical button to an OpenXR action. It
-assumes a Raspberry Pi Pico WH, two Vive Trackers visible to Monado's
+assumes two Raspberry Pi Pico WH units, two Vive Trackers visible to Monado's
 SteamVR Lighthouse driver, and a Linux machine running the patched Monado service.
 
 ## 1. The complete path
 
-The controller has two independent data sources:
+Each hand has independent tracking and button input:
 
 ```text
 left Vive Tracker  ───────────────┐
-                                   ├─ Monado Flow Motion xrt_device ── OpenXR
-right Vive Tracker ───────────────┘
-
-Pico GPIOs ── Pico firmware ── Wi-Fi/UDP ── Rust socket thread in Monado
+left Pico GPIOs ── UDP port 4243 ─┤
+                                  ├─ Monado Flow Motion xrt_device ── OpenXR
+right Vive Tracker ──────────────┤
+right Pico GPIOs ── UDP port 4242 ┘
 ```
 
 The trackers already work as Lighthouse devices. The Flow Motion patch does
 not replace their tracking driver. It borrows each tracker and creates a thin
 Index-controller device whose grip and aim poses come from that tracker.
 
-The Pico is responsible for electrical input and transport only. It reads the
-configured buttons and two analog joystick channels, packs them into a small
-binary frame, and sends changes immediately plus a low-rate keepalive. Rust in
-Monado owns the socket, decodes frames, applies the hand-selection state
-machine, and presents a C ABI to the small Monado adapter.
+Each Pico is responsible for one hand's electrical input and transport only.
+It reads the configured buttons and two analog joystick channels, packs them
+into a small binary frame, and sends changes immediately plus a low-rate
+keepalive. Rust in Monado owns one socket and input state per hand, decodes the
+frames, and presents a C ABI to the small Monado adapter.
 
 This split is deliberate. GPIO and Wi-Fi code belongs on the Pico; OpenXR
 device creation belongs in Monado; shared protocol and state handling stay in
@@ -76,9 +76,11 @@ joystick_x_inverted = true
 joystick_y_inverted = false
 ```
 
-The Pico uses DHCP after joining the network. `monado_host` is the computer
-running Monado, not the Pico's own address. The Monado listener binds to
-`FMC_LISTEN_ADDR`, which defaults to `0.0.0.0:4242`.
+Each Pico uses DHCP after joining the network. `monado_host` is the computer
+running Monado, not the Pico's own address. Configure the existing right-hand
+unit with `monado_port = 4242` and the left-hand unit with
+`monado_port = 4243`. Monado binds those ports through
+`FMC_RIGHT_LISTEN_ADDR` and `FMC_LEFT_LISTEN_ADDR`, respectively.
 
 ### GPIO pins
 
@@ -132,12 +134,10 @@ name into a protocol bit:
 | Configuration action | Monado/OpenXR meaning |
 | --- | --- |
 | `trigger` | Index trigger click and value |
-| `switch_hand` | Toggle active hand; not exposed as an OpenXR action |
 | `a` | Index A click |
 | `b` | Index B click |
 | `grip` | Index squeeze/grip value and force |
 | `system` | Index system click |
-| `both_triggers` | Press both virtual Index triggers simultaneously |
 | `joystick_button` | Index thumbstick click |
 | `unmapped` | Ignore the physical input |
 
@@ -145,19 +145,17 @@ The default mapping is the requested one:
 
 ```toml
 trigger1_action = "trigger"
-trigger2_action = "switch_hand"
+trigger2_action = "unmapped"
 button_a_action = "a"
 button_b_action = "b"
 grip_action = "grip"
 system1_action = "system"
-system2_action = "both_triggers"
+system2_action = "unmapped"
 joystick_button_action = "joystick_button"
 ```
 
-`System2` uses the special `both_triggers` action for VRChat FBT calibration.
-Unlike normal actions, it bypasses the selected-hand switch only for the
-trigger: both virtual controllers report their trigger click and value while
-the button is held. Other inputs still go only to the selected hand.
+Trigger 2 and System 2 are deliberately unmapped. Each remaining action is
+reported only by the virtual controller for the Pico's configured UDP port.
 
 ## 4. Build and flash the Pico
 
@@ -176,7 +174,9 @@ The ELF is at:
 target/thumbv6m-none-eabi/release/flow_motion_controller_firmware
 ```
 
-Hold BOOTSEL while connecting the Pico, then run:
+Build and flash once with `monado_port = 4242` for the right hand, then again
+with `monado_port = 4243` for the left hand. Hold BOOTSEL while connecting the
+corresponding Pico, then run:
 
 ```sh
 nix develop -c cargo run --release
@@ -193,7 +193,7 @@ Rebuild after changing either the TOML configuration or `memory.x`.
 
 ## 5. Understand the binary protocol
 
-The Pico samples buttons and joystick channels every 1 ms. It sends a fixed-size
+Each Pico samples buttons and joystick channels every 1 ms. It sends a fixed-size
 UDP datagram immediately when their logical state changes, then repeats that
 state twice at 1 ms intervals with the same sequence number. A newer input state
 supersedes any pending repeats, so a release cannot be followed by stale press
@@ -216,18 +216,18 @@ The frame definition and encoder/decoder are in `shared/protocol.rs`. The
 same source file is included by the host Rust library and the `no_std` Pico
 binary, so their framing cannot silently diverge.
 
-The server uses the wrapping sequence number to reject duplicate retransmits
-and out-of-order UDP datagrams and keeps only the newest frame. After 500 ms
-without a frame it accepts a restarted sequence and makes all button and
-joystick values zero. This keeps a disconnected or crashed Pico from leaving a
-virtual button held forever. The 100 ms keepalive leaves several retry
-opportunities before that timeout. The first valid sender owns the input
-session until this timeout; datagrams from other source addresses are ignored
-instead of being allowed to advance the controller's global sequence.
+Each hand's server uses the wrapping sequence number to reject duplicate
+retransmits and out-of-order UDP datagrams and keeps only that hand's newest
+frame. After 500 ms without a frame it accepts a restarted sequence and makes
+that hand's button and joystick values zero. This keeps a disconnected or
+crashed Pico from leaving a virtual button held forever. The 100 ms keepalive
+leaves several retry opportunities before that timeout. The first valid sender
+owns its hand's input session until this timeout; datagrams from other source
+addresses are ignored.
 
-The listener is intentionally a local-LAN POC endpoint. It has no
-authentication or encryption. Keep `FMC_LISTEN_ADDR` on a trusted VR LAN or
-place it behind an appropriate firewall before treating this as a general
+The listeners are intentionally local-LAN POC endpoints. They have no
+authentication or encryption. Keep both listen addresses on a trusted VR LAN
+or place them behind an appropriate firewall before treating this as a general
 network service.
 
 ## Debugging the firmware connection without Monado
@@ -240,36 +240,18 @@ FMC_DEBUG_LISTEN_ADDR=0.0.0.0:4242 \
 nix develop -c cargo run --bin flow-motion-debug-server
 ```
 
-`FMC_DEBUG_LISTEN_ADDR` defaults to `0.0.0.0:4242`. If it is omitted, the
-server also accepts the normal `FMC_LISTEN_ADDR` setting. It prints the source
-and contents of every decoded 16-byte UDP datagram. Action names include
-`Trigger`, `BothTriggers`, `SwitchHand`, `A`, `B`, `Grip`, `System`, and
-`JoystickButton`.
+`FMC_DEBUG_LISTEN_ADDR` defaults to `0.0.0.0:4242`. Run it with port `4243` to
+inspect the left-hand unit. It prints the source and contents of every decoded
+16-byte UDP datagram. Action names include `Trigger`, `A`, `B`, `Grip`,
+`System`, and `JoystickButton`.
 
-## 6. Understand hand switching
+## 6. Understand fixed hand routing
 
-The Rust runtime starts with `active_right = true`. Every decoded frame has a
-sequence number, so the runtime processes the switch button at most once per
-frame even though Monado polls the left and right virtual devices separately.
-
-The switch is edge-triggered:
-
-```text
-right active, switch released  -> right receives buttons
-right active, switch pressed   -> active hand becomes left
-left active, switch held       -> stays left
-left active, switch released   -> stays left
-left active, switch pressed    -> active hand becomes right
-```
-
-The first switch edge takes effect immediately. A 20 ms lockout after each
-accepted press or release suppresses mechanical contact bounce without adding
-latency to a normal hand switch.
-
-The inactive controller still exists and still exposes the selected tracker's
-pose. Its buttons are zero except while `both_triggers` is held. This allows
-OpenXR applications to keep both controller devices and poses stable while the
-single physical block changes which hand receives its actions.
+The right-hand Pico sends to port `4242`, and the left-hand Pico sends to port
+`4243`. Each listener has independent peer ownership, sequence ordering,
+timeout, and latest input. Monado's right device reads only the right state and
+its left device reads only the left state, so no button or runtime state can
+switch input between hands.
 
 ## 7. How Monado is patched
 
@@ -361,8 +343,9 @@ thumb-forward. The common roll plus grip-only local-X rotation fixes both paths
 independently.
 
 The Rust runtime is reference-counted. Both virtual devices share the same
-socket server and hand-selection state. Each device owns one Rust handle, and
-the final handle shuts down the server thread during Monado device teardown.
+runtime, which owns a separate socket thread and input state for each hand.
+Each device owns one Rust handle, and the final handle shuts down both server
+threads during Monado device teardown.
 
 ## 8. Run Monado
 
@@ -380,7 +363,8 @@ FMC_ENABLE=1 \
 STEAMVR_LH_ENABLE=1 \
 FMC_LEFT_TRACKER_SERIAL=LHR-LEFT_SERIAL \
 FMC_RIGHT_TRACKER_SERIAL=LHR-RIGHT_SERIAL \
-FMC_LISTEN_ADDR=0.0.0.0:4242 \
+FMC_RIGHT_LISTEN_ADDR=0.0.0.0:4242 \
+FMC_LEFT_LISTEN_ADDR=0.0.0.0:4243 \
 ./result/bin/monado-service
 ```
 
@@ -487,8 +471,8 @@ XR_RUNTIME_JSON="$PWD/result/share/openxr/1/openxr_monado.json" hello_xr -G Vulk
 
 The exact application is not important for the POC; it should report Index
 controllers on both configured hands. Move a tracker to verify pose tracking,
-press A/B/trigger/grip/system to verify button routing, and press the switch
-button to verify the active-hand behavior.
+press A/B/trigger/grip/system on each unit, and verify that only its matching
+virtual hand responds.
 
 ## 9. Nix workflow
 
@@ -526,9 +510,10 @@ Check all of these:
 
 ### The socket server fails to start
 
-Look for the Rust log line showing the listener address. Another process may
-already use the port. Change `FMC_LISTEN_ADDR` or stop the old service. The
-Pico's `monado_host` and `monado_port` must point to the same address and port.
+Look for the Rust log lines showing both listener addresses. Another process
+may already use one of the ports. Change `FMC_RIGHT_LISTEN_ADDR` or
+`FMC_LEFT_LISTEN_ADDR`, or stop the old service. Each Pico's `monado_host` and
+`monado_port` must point to its matching listener.
 
 ### The Pico joins Wi-Fi but buttons do nothing
 
@@ -540,9 +525,9 @@ or blocked UDP path looks like released buttons by design.
 
 ### The wrong hand receives input
 
-The initial mode is always right. Release the switch button, press it once,
-and wait for one frame before testing the other hand. A held switch does not
-toggle repeatedly; it must be released and pressed again.
+Check the firmware port first: the right-hand unit must send to `4242`, and the
+left-hand unit must send to `4243`. If custom listen addresses are configured,
+their ports must match the corresponding firmware images.
 
 ### The pose is offset or rotated incorrectly
 
@@ -566,9 +551,9 @@ Use the affected application to identify the layer before changing anything:
 
 This is intentionally a production-usable POC rather than a generalized
 controller framework. The host library has focused unit tests for calibration,
-pose composition, UDP ordering and source ownership, dual-trigger routing, and
-switch debounce, but hardware tracking and application pose consumption still
-require testing in the headset. It does not include WiVRn patches, a GUI
+pose composition, UDP ordering, source ownership, and per-hand isolation, but
+hardware tracking and application pose consumption still require testing in
+the headset. It does not include WiVRn patches, a GUI
 configuration editor, network authentication, or automatic tracker discovery.
 Those are separate projects and should be added only when the real hardware
 reveals a need for them.

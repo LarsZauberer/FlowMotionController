@@ -59,7 +59,7 @@ fn print_frame(peer: &str, frame: InputFrame) {
 
 fn main() {
     let address = env::var("FMC_DEBUG_LISTEN_ADDR")
-        .or_else(|_| env::var("FMC_LISTEN_ADDR"))
+        .or_else(|_| env::var("FMC_RIGHT_LISTEN_ADDR"))
         .unwrap_or_else(|_| "0.0.0.0:4242".to_owned());
     let socket = UdpSocket::bind(&address)
         .unwrap_or_else(|error| panic!("cannot bind debug server to {address}: {error}"));

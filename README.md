@@ -9,19 +9,26 @@
 > AI written and therefore might include poorly written explanations.
 
 This repository builds a proof-of-concept Flow Motion Controller from two
-Lighthouse Vive Trackers and one configurable Raspberry Pi Pico WH controller
-block.
+Lighthouse Vive Trackers and two configurable Raspberry Pi Pico WH controller
+blocks, one per hand.
 
 ## Quick start
 
 1. Edit [`firmware/firmware-config.toml`](firmware/firmware-config.toml) with
    the Wi-Fi credentials, Monado host, port, GPIO pinout, and button actions.
-2. Build the patched Monado package and the firmware:
+   Use port `4242` for the right-hand unit and `4243` for the left-hand unit.
+2. Build the patched Monado package, then build one firmware image for each
+   port:
 
    ```sh
    nix build .#monado
+   # Build the right-hand image with monado_port = 4242.
    FMC_FIRMWARE_CONFIG="$PWD/firmware/firmware-config.toml" \
-     nix build --impure .#firmware -o firmware-result
+     nix build --impure .#firmware -o firmware-right-result
+
+   # Change monado_port to 4243, then build the left-hand image.
+   FMC_FIRMWARE_CONFIG="$PWD/firmware/firmware-config.toml" \
+     nix build --impure .#firmware -o firmware-left-result
    ```
 
    The firmware configuration stays ignored by Git. `FMC_FIRMWARE_CONFIG`
@@ -53,20 +60,22 @@ block.
     joystick_y_pin      = 26
 
     trigger1_action        = "trigger"
-    trigger2_action        = "switch_hand"
+    trigger2_action        = "unmapped"
     button_a_action        = "a"
     button_b_action        = "b"
     grip_action            = "grip"
     system1_action         = "system"
-    system2_action         = "both_triggers"
+    system2_action         = "unmapped"
     joystick_button_action = "joystick_button"
    ```
 
-3. Put the Pico in BOOTSEL mode and flash the resulting ELF:
+3. Put each Pico in BOOTSEL mode and flash its corresponding ELF:
 
    ```sh
    sudo picotool load -u -v -x -t elf \
-     firmware-result/flow_motion_controller_firmware
+     firmware-right-result/flow_motion_controller_firmware
+   sudo picotool load -u -v -x -t elf \
+     firmware-left-result/flow_motion_controller_firmware
    ```
 
 4. Discover the exact serial numbers of the left and right Vive Trackers,
@@ -77,26 +86,26 @@ block.
    STEAMVR_LH_ENABLE=1 \
    FMC_LEFT_TRACKER_SERIAL=LHR-LEFT_SERIAL \
    FMC_RIGHT_TRACKER_SERIAL=LHR-RIGHT_SERIAL \
-   FMC_LISTEN_ADDR=0.0.0.0:4242 \
+   FMC_RIGHT_LISTEN_ADDR=0.0.0.0:4242 \
+   FMC_LEFT_LISTEN_ADDR=0.0.0.0:4243 \
    ./result/bin/monado-service
    ```
 
-The Pico samples input every 1 ms and sends a 16-byte UDP frame immediately
+Each Pico samples input every 1 ms and sends a 16-byte UDP frame immediately
 when a button or joystick value changes. It repeats a changed state three times
 at 1 ms intervals, while a newer state supersedes pending repeats. An
 unchanged-state frame every 100 ms keeps held inputs alive. Monado exposes two
-Index-controller devices: each keeps the pose of its configured tracker, while
-only the selected hand receives the normal button and joystick values. The
-switch button starts in right-hand mode and toggles to the left hand and back.
-`System2` sends the trigger action to both hands simultaneously for VRChat FBT
-calibration, and the grip button supplies both Index squeeze value and force so
-WayVR can grab windows.
+Index-controller devices: each keeps the pose of its configured tracker and
+receives input only from its dedicated UDP port. Trigger 2 and System 2 are
+unmapped. The grip button supplies both Index squeeze value and force so WayVR
+can grab windows.
 
 The complete explanation, configuration reference, protocol, Monado patch,
 firmware build, and troubleshooting guide are in
 [the tutorial](docs/tutorial.md).
 
-To test the Pico connection without Monado, stop the Monado service and run:
+To test either Pico connection without Monado, stop the Monado service and run
+the debug server on that hand's port:
 
 ```sh
 FMC_DEBUG_LISTEN_ADDR=0.0.0.0:4242 \
@@ -156,6 +165,6 @@ nix develop
 ```
 
 The host library has focused tests for calibration, pose composition, UDP
-ordering and source ownership, dual-trigger routing, and switch debounce. Real
+ordering, source ownership, and per-hand input isolation. Real
 Lighthouse tracking, the Pico GPIO wiring, Wi-Fi, and OpenXR/OpenVR action
 routing still need verification on the hardware.
