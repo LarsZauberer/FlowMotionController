@@ -24,6 +24,7 @@ enum flow_motion_input
 	FMC_THUMBSTICK_CLICK,
 	FMC_GRIP_POSE,
 	FMC_AIM_POSE,
+	FMC_PALM_POSE,
 	FMC_INPUT_COUNT,
 };
 
@@ -68,7 +69,8 @@ flow_motion_get_tracked_pose(struct xrt_device *xdev,
                              int64_t at_timestamp_ns,
                              struct xrt_space_relation *out_relation)
 {
-	if (name != XRT_INPUT_INDEX_GRIP_POSE && name != XRT_INPUT_INDEX_AIM_POSE) {
+	if (name != XRT_INPUT_INDEX_GRIP_POSE && name != XRT_INPUT_INDEX_AIM_POSE &&
+	    name != XRT_INPUT_GENERIC_PALM_POSE) {
 		return XRT_ERROR_INPUT_UNSUPPORTED;
 	}
 
@@ -257,6 +259,7 @@ flow_motion_controller_create(struct xrt_device *tracker, void *rust_state, bool
 	device->base.inputs[FMC_THUMBSTICK_CLICK].name = XRT_INPUT_INDEX_THUMBSTICK_CLICK;
 	device->base.inputs[FMC_GRIP_POSE].name = XRT_INPUT_INDEX_GRIP_POSE;
 	device->base.inputs[FMC_AIM_POSE].name = XRT_INPUT_INDEX_AIM_POSE;
+	device->base.inputs[FMC_PALM_POSE].name = XRT_INPUT_GENERIC_PALM_POSE;
 
 	U_LOG_I("Created %s from tracker %s", device->base.str, tracker->serial);
 	return &device->base;
