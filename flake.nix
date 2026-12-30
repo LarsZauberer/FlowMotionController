@@ -14,7 +14,11 @@
       rust-overlay,
       ...
     }:
-    flake-utils.lib.eachDefaultSystem (
+    let
+      monadoExtension = import ./monado/extension.nix;
+    in
+    { lib = { inherit monadoExtension; }; }
+    // flake-utils.lib.eachDefaultSystem (
       system:
       let
         pkgs = import nixpkgs {
@@ -41,21 +45,7 @@
               path = firmwareConfigPath;
               name = "firmware-config.toml";
             };
-        rustLibrary = pkgs.rustPlatform.buildRustPackage {
-          pname = "flow-motion-controller-rust";
-          version = "0.1.0";
-          src = pkgs.lib.cleanSource ./.;
-          cargoLock.lockFile = ./Cargo.lock;
-          cargoBuildFlags = [
-            "-p"
-            "flow_motion_controller"
-          ];
-          doCheck = false;
-          installPhase = ''
-            mkdir -p $out/lib
-            cp target/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/release/libflow_motion_controller.a $out/lib/
-          '';
-        };
+        rustLibrary = import ./rust-library.nix { inherit pkgs; };
         firmware = pkgs.rustPlatform.buildRustPackage {
           pname = "flow-motion-controller-firmware";
           version = "0.1.0";
@@ -99,26 +89,20 @@
             cp $NIX_BUILD_TOP/source/target/thumbv6m-none-eabi/release/flow_motion_controller_firmware $out/
           '';
         };
-        monado = pkgs.monado.overrideAttrs (old: {
-          pname = "flow-motion-controller-monado";
-          version = "25.1.0-unstable-2026-08-08";
-          src = pkgs.fetchgit {
-            url = "https://gitlab.freedesktop.org/monado/monado.git";
-            rev = "735e29e4e7552b254528dbb20e0e96ec8f32368c";
-            hash = "sha256-l4WM5SrGOrbk//6RDC0+KPoa4fVdMvvOuFJ1DI08WOA=";
+        monado = monadoExtension {
+          inherit pkgs;
+          monado = pkgs.monado.overrideAttrs {
+            version = "25.1.0-unstable-2026-08-08";
+            src = pkgs.fetchFromGitLab {
+              domain = "gitlab.freedesktop.org";
+              owner = "monado";
+              repo = "monado";
+              rev = "735e29e4e7552b254528dbb20e0e96ec8f32368c";
+              hash = "sha256-l4WM5SrGOrbk//6RDC0+KPoa4fVdMvvOuFJ1DI08WOA=";
+            };
+            patches = [ ];
           };
-          patches = [ ./monado/integration.patch ];
-          cmakeFlags = (old.cmakeFlags or [ ]) ++ [
-            (pkgs.lib.cmakeBool "XRT_BUILD_DRIVER_QWERTY" true)
-          ];
-          postPatch = (old.postPatch or "") + ''
-            mkdir -p src/xrt/drivers/flow_motion_controller flow_motion_controller_target/release
-            cp ${./monado/flow_motion_controller.c} src/xrt/drivers/flow_motion_controller/flow_motion_controller.c
-            cp ${./monado/flow_motion_controller.h} src/xrt/drivers/flow_motion_controller/flow_motion_controller.h
-            cp ${./monado/flow_motion_controller_bindings.h} src/xrt/drivers/flow_motion_controller/flow_motion_controller_bindings.h
-            cp ${rustLibrary}/lib/libflow_motion_controller.a flow_motion_controller_target/release/
-          '';
-        });
+        };
         calibrate = pkgs.writeShellApplication {
           name = "flow-motion-calibrate";
           runtimeInputs = [
@@ -195,8 +179,7 @@
       in
       {
         packages = {
-          inherit monado;
-          inherit firmware;
+          inherit monado firmware rustLibrary calibrate;
           default = monado;
         };
 

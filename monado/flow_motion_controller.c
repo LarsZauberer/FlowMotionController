@@ -1,15 +1,23 @@
 // SPDX-License-Identifier: BSL-1.0
 
 #include "flow_motion_controller.h"
+#include "flow_motion_controller_bindings.h"
 
 #include "os/os_time.h"
+#include "util/u_debug.h"
 #include "util/u_device.h"
 #include "util/u_logging.h"
 #include "vive/vive_bindings.h"
 
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+DEBUG_GET_ONCE_BOOL_OPTION(fmc_enable, "FMC_ENABLE", false)
+DEBUG_GET_ONCE_OPTION(fmc_left_serial, "FMC_LEFT_TRACKER_SERIAL", "")
+DEBUG_GET_ONCE_OPTION(fmc_right_serial, "FMC_RIGHT_TRACKER_SERIAL", "")
 
 enum flow_motion_input
 {
@@ -131,7 +139,7 @@ flow_motion_destroy(struct xrt_device *xdev)
 	u_device_free(xdev);
 }
 
-bool
+static bool
 flow_motion_controller_calibrate(struct xrt_device *tracker,
                                  struct xrt_device *head,
                                  void *rust_state,
@@ -210,7 +218,7 @@ flow_motion_controller_calibrate(struct xrt_device *tracker,
 	return success;
 }
 
-struct xrt_device *
+static struct xrt_device *
 flow_motion_controller_create(struct xrt_device *tracker, void *rust_state, bool is_left)
 {
 	if (tracker == NULL || rust_state == NULL) {
@@ -263,4 +271,71 @@ flow_motion_controller_create(struct xrt_device *tracker, void *rust_state, bool
 
 	U_LOG_I("Created %s from tracker %s", device->base.str, tracker->serial);
 	return &device->base;
+}
+
+static struct xrt_device *
+find_tracker(struct xrt_system_devices *xsysd, const char *serial, const char *hand)
+{
+	if (serial[0] == '\0') {
+		U_LOG_E("FMC_%s_TRACKER_SERIAL is empty", hand);
+		return NULL;
+	}
+	for (size_t i = 0; i < xsysd->static_xdev_count; i++) {
+		if (strcmp(xsysd->static_xdevs[i]->serial, serial) == 0) {
+			return xsysd->static_xdevs[i];
+		}
+	}
+	U_LOG_E("No SteamVR tracker with serial '%s' was found", serial);
+	return NULL;
+}
+
+void
+flow_motion_controller_attach(struct xrt_system_devices *xsysd)
+{
+	if (!debug_get_bool_option_fmc_enable()) {
+		return;
+	}
+
+	void *runtime = flow_motion_rust_create();
+	if (runtime == NULL) {
+		U_LOG_E("Failed to start the Flow Motion Controller socket server");
+		return;
+	}
+
+	struct xrt_device *trackers[] = {
+	    find_tracker(xsysd, debug_get_option_fmc_left_serial(), "LEFT"),
+	    find_tracker(xsysd, debug_get_option_fmc_right_serial(), "RIGHT"),
+	};
+	for (size_t hand = 0; hand < 2; hand++) {
+		bool is_left = hand == 0;
+		if (flow_motion_rust_should_calibrate(runtime, is_left)) {
+			bool success = trackers[hand] != NULL &&
+			               flow_motion_controller_calibrate(
+			                   trackers[hand], xsysd->static_roles.head, runtime, is_left);
+			flow_motion_rust_write_calibration_status(runtime, success);
+			flow_motion_rust_destroy(runtime);
+			raise(SIGTERM);
+			return;
+		}
+	}
+
+	size_t controller_count = (trackers[0] != NULL) + (trackers[1] != NULL);
+	if (xsysd->static_xdev_count + controller_count > XRT_SYSTEM_MAX_DEVICES) {
+		U_LOG_E("No free xrt_system device slots for Flow Motion Controllers");
+		flow_motion_rust_destroy(runtime);
+		return;
+	}
+
+	/* Append controllers so the IPC compositor still sees the HMD at index 0. */
+	for (size_t hand = 0; hand < 2; hand++) {
+		if (trackers[hand] == NULL) {
+			continue;
+		}
+		void *state = flow_motion_rust_clone(runtime);
+		struct xrt_device *controller = flow_motion_controller_create(trackers[hand], state, hand == 0);
+		if (controller != NULL) {
+			xsysd->static_xdevs[xsysd->static_xdev_count++] = controller;
+		}
+	}
+	flow_motion_rust_destroy(runtime);
 }

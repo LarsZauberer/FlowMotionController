@@ -255,12 +255,18 @@ switch input between hands.
 
 ## 7. How Monado is patched
 
-The integration patch makes three small changes:
+The integration patch wires the driver into Monado in three steps.
 
 1. It adds a static imported Rust library and compiles the C `xrt_device`
-   adapter when the Qwerty driver is enabled.
+   adapter when `XRT_BUILD_DRIVER_FLOW_MOTION_CONTROLLER` is enabled.
+   This option requires the SteamVR Lighthouse driver.
 2. It links that adapter into the common target list.
-3. It adds optional creation logic to the SteamVR builder.
+3. It lets the SteamVR builder call the adapter after finding the headset.
+
+The patch also changes the SteamVR frame thread to avoid retaining its own
+context, limits active-hand updates to native SteamVR controllers, and frees
+the device system if no headset is found. These fixes apply whenever the
+patch is present, regardless of the driver option.
 
 The SteamVR builder already owns the devices discovered by SteamVR Lighthouse.
 The added logic searches those devices by exact serial number:
